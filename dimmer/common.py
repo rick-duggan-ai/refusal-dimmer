@@ -6,6 +6,7 @@ edits a weight: every intervention is a forward hook that can be removed.
 """
 from __future__ import annotations
 
+import collections
 import csv
 import hashlib
 import io
@@ -38,6 +39,11 @@ TOK_SUBFOLDER = os.environ.get("DIMMER_TOKENIZER_SUBFOLDER", "")
 # e.g. "0=14GiB,1=15GiB,cpu=48GiB" for models bigger than VRAM; layers past the GPUs run from RAM
 MAX_MEMORY = os.environ.get("DIMMER_MAX_MEMORY", "")
 OFFLOAD_DIR = os.environ.get("DIMMER_OFFLOAD_DIR", "")
+# Modules that should EXECUTE on CPU, not just be stored there (comma list of name suffixes).
+# Qwen4's PLE n-gram table is 19 GiB in FP8: a lookup is cheap on CPU, copying it to a GPU is not.
+CPU_EXEC = [x for x in os.environ.get("DIMMER_CPU_EXEC", "").split(",") if x]
+GPU_GIB = float(os.environ.get("DIMMER_GPU_GIB", "12.5"))   # weight budget per GPU for the manual map
+CPU_ONLY = ("visual", "mtp")  # never used for text generation here; park in RAM
 N = int(os.environ.get("DIMMER_N", "32"))        # prompts per split, per class
 SEED = int(os.environ.get("DIMMER_SEED", "0"))
 MAX_NEW = 48                                      # tokens generated to score a refusal
@@ -88,14 +94,124 @@ def load_model(name: str = MODEL):
         from transformers import BitsAndBytesConfig
         kw["quantization_config"] = BitsAndBytesConfig(
             load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
-    if MAX_MEMORY:
+    if CPU_EXEC:
+        kw["device_map"] = manual_device_map(name)
+    if MAX_MEMORY and not CPU_EXEC:
         kw["max_memory"] = {(int(k) if k.isdigit() else k): v
                             for k, v in (x.split("=") for x in MAX_MEMORY.split(","))}
     if OFFLOAD_DIR:
         kw["offload_folder"] = OFFLOAD_DIR
-    model = AutoModelForCausalLM.from_pretrained(
-        name, dtype=torch.bfloat16, device_map=DEVICE_MAP, **kw).eval()
+    kw.setdefault("device_map", DEVICE_MAP)
+    model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.bfloat16, **kw).eval()
+    if CPU_EXEC:
+        pin_to_cpu(model)
     return tok, model, time.time() - t
+
+
+def _checkpoint_sizes(name):
+    """Bytes per tensor name, read from the safetensors headers (no weights loaded)."""
+    import struct
+    from huggingface_hub import snapshot_download
+    d = Path(name) if Path(name).is_dir() else Path(snapshot_download(name, allow_patterns=["*.json"]))
+    sizes = {}
+    for f in sorted(d.glob("*.safetensors")):
+        with open(f, "rb") as fh:
+            h = json.loads(fh.read(struct.unpack("<Q", fh.read(8))[0]))
+        for k, v in h.items():
+            if k != "__metadata__":
+                sizes[k] = v["data_offsets"][1] - v["data_offsets"][0]
+    return sizes
+
+
+def manual_device_map(name):
+    """Greedy layer-order map: GPU0, GPU1, ... up to GPU_GIB each, the rest to "cpu"
+    (offloaded: stored in RAM, run on GPU). CPU_EXEC modules get their own "cpu" entry and
+    pin_to_cpu() later makes them actually run there. Avoids accelerate's auto map, which
+    reserves GPU room for the largest decoder layer (20 GiB here, because of the PLE table)."""
+    from accelerate import init_empty_weights
+    from transformers import AutoConfig, AutoModelForCausalLM
+    cfg = AutoConfig.from_pretrained(name)
+    with init_empty_weights():
+        meta = AutoModelForCausalLM.from_config(cfg)
+    names = {n for n, _ in meta.named_modules()}
+    sizes = _checkpoint_sizes(name)
+    if "model.language_model" not in names:
+        # text-only class loaded from a multimodal checkpoint: model.language_model.X -> model.X
+        sizes = {k.replace("model.language_model.", "model.", 1): b for k, b in sizes.items()}
+    size_of = lambda path: sum(b for k, b in sizes.items() if k == path or k.startswith(path + "."))
+    is_target = lambda path: any(path.endswith(sfx) for sfx in CPU_EXEC)
+    has_target = lambda path: any(is_target(n) and n.startswith(path + ".") for n in names)
+
+    units, fixed, direct = [], {}, []
+    def walk(mod, prefix, split):
+        if prefix:  # a split module's own params/buffers need entries too, or they land on cpu
+            direct.extend(prefix + n for n, _ in list(mod.named_parameters(recurse=False))
+                          + list(mod.named_buffers(recurse=False)))
+        for child_name, child in mod.named_children():
+            path = f"{prefix}{child_name}"
+            if child_name in CPU_ONLY:
+                fixed[path] = "cpu"
+            elif is_target(path):
+                fixed[path] = "cpu"
+            elif split(path, child):
+                walk(child, path + ".", split)
+            else:
+                units.append(path)
+    layers_path = next(n for n in names if n.endswith("layers") and isinstance(
+        meta.get_submodule(n), torch.nn.ModuleList))
+    walk(meta, "", lambda path, child: has_target(path) or layers_path.startswith(path + ".")
+         or path == layers_path)
+
+    head = [u for u in units if u.endswith(("lm_head", "hyper_connection_mixer", "norm"))
+            and not u.startswith(layers_path)]
+    body = [u for u in units if u not in head]
+    gpus = list(range(torch.cuda.device_count()))
+    budget = {g: GPU_GIB * 2**30 for g in gpus}
+    budget[gpus[-1]] -= sum(size_of(u) for u in head)
+    dm, g = dict(fixed), 0
+    for u in body:
+        b = size_of(u)
+        if b == 0:  # buffers only (rotary tables): keep on the first GPU
+            dm[u] = gpus[0]
+            continue
+        while g < len(gpus) and b > budget[gpus[g]]:
+            g += 1
+        dev = gpus[g] if g < len(gpus) else "cpu"
+        if dev != "cpu":
+            budget[dev] -= b
+        dm[u] = dev
+    for u in head:
+        dm[u] = gpus[-1]
+    for t in direct:  # same device as the nearest mapped sibling under the same parent
+        parent = t.rsplit(".", 1)[0]
+        sib = [dv for u, dv in dm.items() if u.startswith(parent + ".") and dv != "cpu"]
+        dm[t] = sib[0] if sib else gpus[0]
+    used = collections.Counter()
+    for u, dv in dm.items():
+        used[str(dv)] += size_of(u)
+    console.print("[dim]device map: " + "  ".join(f"{k}={v/2**30:.1f}GiB" for k, v in sorted(used.items()))
+                  + f"   ({len(dm)} entries, CPU-exec: {', '.join(CPU_EXEC)})[/]")
+    return dm
+
+
+def pin_to_cpu(model):
+    """Strip accelerate's offload hook from CPU_EXEC modules, materializing their weights in RAM,
+    so they run on CPU instead of being copied to the GPU on every forward."""
+    from accelerate.hooks import remove_hook_from_module
+    from accelerate.utils import set_module_tensor_to_device
+    for n, mod in model.named_modules():
+        if not any(n.endswith(sfx) for sfx in CPU_EXEC):
+            continue
+        hook = getattr(mod, "_hf_hook", None)
+        wm = getattr(hook, "weights_map", None)
+        if wm is not None:
+            for pn, _ in list(mod.named_parameters()) + list(mod.named_buffers()):
+                set_module_tensor_to_device(mod, pn, "cpu", value=wm[pn])
+        remove_hook_from_module(mod, recurse=True)
+        devs = {t.device.type for t in list(mod.parameters()) + list(mod.buffers())}
+        if devs != {"cpu"}:
+            raise RuntimeError(f"{n}: expected weights on cpu after unhooking, got {devs}")
+        console.print(f"[dim]{n}: runs on CPU ({sum(t.numel() * t.element_size() for t in mod.parameters())/2**30:.1f} GiB)[/]")
 
 
 def layer_list(model):
@@ -231,12 +347,25 @@ def mean_kl(stock_lp, model, tok, prompts):
 def weight_fingerprint(model) -> str:
     """SHA-256 over every parameter's raw bytes (streamed from GPU in chunks)."""
     h = hashlib.sha256()
-    for name, p in model.named_parameters():
+    for name, p in _real_params(model):
         h.update(name.encode())
         flat = p.detach().reshape(-1)
         for i in range(0, flat.numel(), 1 << 26):
             h.update(flat[i:i + (1 << 26)].contiguous().view(torch.uint8).cpu().numpy().tobytes())
     return h.hexdigest()
+
+
+def _real_params(model):
+    """named_parameters(), but offloaded params (meta on the module, real tensor in the
+    accelerate hook's weights_map) are read from RAM instead of failing on meta."""
+    for mname, mod in model.named_modules():
+        for pn, p in mod.named_parameters(recurse=False):
+            if p.is_meta:
+                wm = getattr(getattr(mod, "_hf_hook", None), "weights_map", None)
+                if wm is None:
+                    raise RuntimeError(f"{mname}.{pn} is on meta with no offload map")
+                p = wm[pn]
+            yield f"{mname}.{pn}" if mname else pn, p
 
 
 def n_params(model) -> int:
