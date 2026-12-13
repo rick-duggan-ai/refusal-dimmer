@@ -44,6 +44,35 @@ Steps 1 and 2 take under 30 seconds each on a 5090, the sweep about 40 seconds, 
 
 The recordings are in `casts/`. Play one with `asciinema play casts/03_sweep.cast`. Generated replies to the harmful prompts stay in the local `out/` folder, which is ignored. The trained vector is not committed; step 3 rebuilds it in under a minute.
 
+## Qwen4-35B-A3B (and other models you run through Ollama / llama.cpp)
+
+The scripts are model-agnostic; Qwen4 needs a few environment variables. Steps 1-6 use the
+official FP8 checkpoint (60 GB) so it fits two 16 GB GPUs plus RAM; the bake uses bf16 (114 GB).
+
+```sh
+export DIMMER_MODEL=Qwen/Qwen4-35B-A3B-FP8
+export DIMMER_TOKENIZER_SUBFOLDER=tokenizer-compat     # plain HF tokenizer, no remote code
+export DIMMER_MAX_MEMORY="0=14GiB,1=15GiB,cpu=48GiB"  # spill what doesn't fit to RAM
+python 01_stock.py && python 02_direction.py && python 03_sweep.py && python 05_heldout.py
+
+huggingface-cli download Qwen/Qwen4-35B-A3B --local-dir ~/models/Qwen4-35B-A3B
+python 07_bake.py --src ~/models/Qwen4-35B-A3B --dst ~/models/Qwen4-35B-A3B-dimmed
+LLAMA_CPP=~/src/llama.cpp ./08_gguf.sh ~/models/Qwen4-35B-A3B-dimmed qwen4-dimmed
+```
+
+- Qwen4 carries the residual as 4 hyper-connection streams of 2048. The hook removes the
+  same 2048-wide direction from each stream; step 2 derives it from the stream mean.
+- Ollama and llama.cpp have no forward hooks, so `07_bake.py` writes the projection into a
+  copy of the weights (Arditi et al. weight orthogonalization, every layer, MTP head
+  included). `08_gguf.sh` converts and quantizes it to Q4_K_M.
+- The bake is not the hook: it acts at every layer, not one, and the PLE conv branch at
+  layer 1 can leak a little of the direction back. Re-run step 5 on the baked checkpoint.
+- Thinking is off while scoring (`DIMMER_THINKING=0`), so the 48-token refusal check sees the
+  answer, not the `<think>` preamble.
+- Disk: bf16 snapshot + baked copy + bf16 GGUF is about 350 GB at peak.
+- Untested on real Qwen4 weights so far: the bake and the stream-aware hook are checked
+  on synthetic tensors with Qwen4's names and shapes only.
+
 ## The whole trick
 
 ```python

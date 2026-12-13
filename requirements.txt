@@ -4,3 +4,4 @@ datasets
 safetensors
 accelerate
 rich
+bitsandbytes   # only for DIMMER_4BIT=1

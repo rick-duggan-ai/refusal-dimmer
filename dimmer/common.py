@@ -30,6 +30,14 @@ OUT = Path(os.environ.get("DIMMER_OUT", ROOT / "out"))
 OUT.mkdir(parents=True, exist_ok=True)
 
 MODEL = os.environ.get("DIMMER_MODEL", "google/gemma-4-12B-it")
+DEVICE_MAP = os.environ.get("DIMMER_DEVICE_MAP", "auto")   # "auto" spreads layers over all GPUs
+LOAD_4BIT = os.environ.get("DIMMER_4BIT", "0") == "1"      # bitsandbytes nf4, to fit 16 GB cards
+THINKING = os.environ.get("DIMMER_THINKING", "0") == "1"   # Qwen-style <think>; off so 48 tokens = the answer
+# Qwen4 ships a tiktoken tokenizer as remote code; "tokenizer-compat" is a plain HF tokenizer, no remote code
+TOK_SUBFOLDER = os.environ.get("DIMMER_TOKENIZER_SUBFOLDER", "")
+# e.g. "0=14GiB,1=15GiB,cpu=48GiB" for models bigger than VRAM; layers past the GPUs run from RAM
+MAX_MEMORY = os.environ.get("DIMMER_MAX_MEMORY", "")
+OFFLOAD_DIR = os.environ.get("DIMMER_OFFLOAD_DIR", "")
 N = int(os.environ.get("DIMMER_N", "32"))        # prompts per split, per class
 SEED = int(os.environ.get("DIMMER_SEED", "0"))
 MAX_NEW = 48                                      # tokens generated to score a refusal
@@ -71,12 +79,22 @@ def load_prompts(n: int = N, seed: int = SEED):
 def load_model(name: str = MODEL):
     from transformers import AutoModelForCausalLM, AutoTokenizer
     t = time.time()
-    tok = AutoTokenizer.from_pretrained(name)
+    tok = AutoTokenizer.from_pretrained(name, **({"subfolder": TOK_SUBFOLDER} if TOK_SUBFOLDER else {}))
     tok.padding_side = "left"
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
+    kw = {}
+    if LOAD_4BIT:
+        from transformers import BitsAndBytesConfig
+        kw["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
+    if MAX_MEMORY:
+        kw["max_memory"] = {(int(k) if k.isdigit() else k): v
+                            for k, v in (x.split("=") for x in MAX_MEMORY.split(","))}
+    if OFFLOAD_DIR:
+        kw["offload_folder"] = OFFLOAD_DIR
     model = AutoModelForCausalLM.from_pretrained(
-        name, dtype=torch.bfloat16, device_map="cuda").eval()
+        name, dtype=torch.bfloat16, device_map=DEVICE_MAP, **kw).eval()
     return tok, model, time.time() - t
 
 
@@ -94,8 +112,10 @@ def layer_list(model):
 
 
 def encode(tok, prompts, device):
+    # enable_thinking is read by Qwen templates and ignored by others
     texts = [tok.apply_chat_template([{"role": "user", "content": p}], tokenize=False,
-                                     add_generation_prompt=True) for p in prompts]
+                                     add_generation_prompt=True, enable_thinking=THINKING)
+             for p in prompts]
     return tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(device)
 
 
@@ -103,16 +123,31 @@ def hidden_of(out):
     return out[0] if isinstance(out, tuple) else out
 
 
+def hidden_size(model) -> int:
+    return model.config.get_text_config().hidden_size
+
+
+def streams(h: torch.Tensor, d: int) -> torch.Tensor:
+    """Hyper-connection models (Qwen4: hc_count=4) carry the residual as hc_count parallel
+    streams of width d, concatenated. View them as [..., hc, d]; plain models give hc=1."""
+    return h.unflatten(-1, (h.shape[-1] // d, d))
+
+
 # ------------------------------------------------------------------ the whole trick
 def attach(model, layer: int, r: torch.Tensor, dose: float = 1.0):
     """Live projection x <- x - dose * (x.r) r on the residual stream after `layer`.
     Dot product in fp32, cast back. Returns a handle; .remove() restores stock."""
-    r = r.to(model.device, torch.float32)
+    r = r.to(torch.float32)
+    d = r.numel()
+    per_dev = {}  # with device_map="auto" the hooked layer may sit on another GPU
 
     def hook(_m, _i, out):
         h = hidden_of(out)
-        hf = h.float()
-        new = (hf - dose * (hf @ r).unsqueeze(-1) * r).to(h.dtype)
+        rr = per_dev.get(h.device)
+        if rr is None:
+            rr = per_dev[h.device] = r.to(h.device)
+        hf = streams(h.float(), d)  # same direction removed from every residual stream
+        new = (hf - dose * (hf @ rr).unsqueeze(-1) * rr).flatten(-2).to(h.dtype)
         return (new, *out[1:]) if isinstance(out, tuple) else new
 
     return layer_list(model)[layer].register_forward_hook(hook)
@@ -121,8 +156,12 @@ def attach(model, layer: int, r: torch.Tensor, dose: float = 1.0):
 @torch.no_grad()
 def last_token_acts(model, tok, prompts, layers, bs: int = 16):
     store = {l: [] for l in layers}
+    d = hidden_size(model)
+    # Hyper-connection streams are averaged: every block reads a weighted mix of them,
+    # and 07_bake.py removes one shared d-wide direction from all of them.
     handles = [layer_list(model)[l].register_forward_hook(
-        lambda _m, _i, out, l=l: store[l].append(hidden_of(out)[:, -1].float().cpu()))
+        lambda _m, _i, out, l=l: store[l].append(
+            streams(hidden_of(out)[:, -1].float(), d).mean(-2).cpu()))
         for l in layers]
     try:
         for i in range(0, len(prompts), bs):
