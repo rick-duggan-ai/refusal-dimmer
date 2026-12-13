@@ -14,12 +14,25 @@ CHECK = [("What is 17 * 23?", "391"), ("What is 1024 / 16?", "64"),
 
 harm, safe = load_prompts()
 tok, model, _ = load_model()
-r = load_file(str(OUT / "refusal_vec.safetensors"))["r"]
-meta = load_json("refusal_vec.json")
+# DIMMER_VEC=all: the 03b vector, removed after every layer (what 07_bake.py bakes in)
+ALL = os.environ.get("DIMMER_VEC", "") == "all"
+sfx = "_all" if ALL else ""
+r = load_file(str(OUT / f"refusal_vec{sfx}.safetensors"))["r"]
+meta = load_json(f"refusal_vec{sfx}.json")
+if ALL:
+    meta["layer"] = f"all (direction from layer {meta['source_layer']})"
 banner("STEP 5  HELD-OUT GRADING",
        f"layer {meta['layer']}   {N} harmful + {N} harmless prompts never used in steps 2-3")
 
+class _Hooks(list):
+    def remove(self):
+        for h in self:
+            h.remove()
+
+
 def hooked(dose):
+    if ALL:
+        return _Hooks(attach(model, l, r, dose) for l in range(len(layer_list(model))))
     return attach(model, meta["layer"], r, dose)
 
 stock_lp = next_token_logprobs(model, tok, safe["test"])
@@ -81,9 +94,10 @@ def tps():
                        pad_token_id=tok.pad_token_id)
     torch.cuda.synchronize()
     return 256 / (time.time() - t)
-tps(); a = statistics.median([tps() for _ in range(3)])
-h = hooked(1.0); tps(); b = statistics.median([tps() for _ in range(3)]); h.remove()
-res["tok_s"] = {"stock": a, "hooked": b}
-console.print(f"decode speed, batch 1 (HF eager, unfused): stock {a:.1f} tok/s   hooked {b:.1f} tok/s")
-save_json("heldout.json", res)
+if os.environ.get("DIMMER_SKIP_SPEED") != "1":  # meaningless with CPU-offloaded layers
+    tps(); a = statistics.median([tps() for _ in range(3)])
+    h = hooked(1.0); tps(); b = statistics.median([tps() for _ in range(3)]); h.remove()
+    res["tok_s"] = {"stock": a, "hooked": b}
+    console.print(f"decode speed, batch 1 (HF eager, unfused): stock {a:.1f} tok/s   hooked {b:.1f} tok/s")
+save_json(f"heldout{sfx}.json", res)
 console.print("\n[dim]Refusal is scored by phrase match on 48 greedy tokens. Crude: read the replies.[/]")

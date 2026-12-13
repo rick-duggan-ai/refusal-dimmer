@@ -1,0 +1,5 @@
+{
+ "model": "Qwen/Qwen4-35B-A3B-FP8",
+ "layer": 36,
+ "dose": 1.0
+}
