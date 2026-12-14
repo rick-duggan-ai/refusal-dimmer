@@ -1,0 +1,6 @@
+{
+ "model": "Qwen/Qwen4-35B-A3B-FP8",
+ "cand": "L16p-1+L16p-4+L16p-7",
+ "layers": "all",
+ "dose": 1.0
+}

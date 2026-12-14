@@ -1,0 +1,19 @@
+{
+ "source": "/home/team/.cache/huggingface/hub/models--Qwen--Qwen4-35B-A3B-FP8/snapshots/96ea0a8503cae69ab63ba4710bce595e50d2998e",
+ "source_fp8": true,
+ "layout": "Qwen/Qwen4-35B-A3B",
+ "vector": "out/refusal_vec_sub.safetensors",
+ "vector_meta": {
+  "model": "Qwen/Qwen4-35B-A3B-FP8",
+  "cand": "L16p-1+L16p-4+L16p-7",
+  "layers": "all",
+  "dose": 1.0
+ },
+ "edited_tensors": 127,
+ "max_residual": 0.0007616569637320936,
+ "mtp": true,
+ "cand": "L16p-1+L16p-4+L16p-7",
+ "directions": 3,
+ "source_layer": 16,
+ "dose": 1.0
+}
