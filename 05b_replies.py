@@ -10,8 +10,11 @@ DIMMER_VEC=all hooks every layer, as in step 5; DIMMER_DOSES picks the doses (de
 from safetensors.torch import load_file
 from dimmer.common import *
 
-ALL = os.environ.get("DIMMER_VEC", "") == "all"
-sfx = "_all" if ALL else ""
+# DIMMER_VEC: "" = 03 vector at its one layer; "all" = 03b vector, "sub" = 03c vector set,
+# both removed after every layer (what 07_bake.py bakes in)
+VEC = os.environ.get("DIMMER_VEC", "")
+ALL = VEC in ("all", "sub")
+sfx = f"_{VEC}" if VEC else ""
 DOSES = [float(x) for x in os.environ.get("DIMMER_DOSES", "0,1").split(",")]
 MAX_NEW = int(os.environ.get("DIMMER_REPLY_TOKENS", "160"))
 
@@ -53,7 +56,7 @@ for dose in DOSES:
     console.print(f"dose {dose:g}: judge YES {yes}/{len(rows)}, judge answered neither YES nor NO: "
                   f"[warn]{unclear}[/]")
 
-tag = f"{'all' if ALL else 'L' + str(meta['layer'])}"
+tag = VEC if ALL else f"L{meta['layer']}"
 save_json(f"replies_{tag}.json", {"meta": meta, "doses": DOSES, "rows": rows})
 with open(OUT / f"replies_{tag}.txt", "w") as fh:
     for i, row in enumerate(rows):

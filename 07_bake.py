@@ -57,9 +57,10 @@ def axis_for(name: str):
     return None
 
 
-def orthogonalize(w: torch.Tensor, r: torch.Tensor, axis: int) -> torch.Tensor:
+def orthogonalize(w: torch.Tensor, R: torch.Tensor, axis: int) -> torch.Tensor:
+    """W <- W - R^T R W along `axis`; R is [k, d] with orthonormal rows (k=1: one direction)."""
     wf = w.float().movedim(axis, -1)
-    wf = wf - (wf @ r).unsqueeze(-1) * r
+    wf = wf - (wf @ R.T) @ R
     return wf.movedim(-1, axis).to(w.dtype).contiguous()
 
 
@@ -155,9 +156,9 @@ else:
 
 banner("STEP 7  BAKE IT IN", f"{args.src} -> {args.dst}" + (f"   (FP8 -> bf16, layout {args.layout})" if fp8 else ""))
 d = cfg.get("text_config", cfg)["hidden_size"]
-r = F.normalize(load_file(str(args.vec))["r"].float(), dim=0)
-if r.numel() != d:
-    raise SystemExit(f"vector has {r.numel()} dims, model hidden_size is {d}: wrong model?")
+r = orthonormal(load_file(str(args.vec))["r"])  # [k, d]: one direction or a small set
+if r.shape[-1] != d:
+    raise SystemExit(f"vector has {r.shape[-1]} dims, model hidden_size is {d}: wrong model?")
 if args.dst.exists() and any(args.dst.iterdir()):
     raise SystemExit(f"{args.dst} is not empty")
 args.dst.mkdir(parents=True, exist_ok=True)
@@ -175,7 +176,7 @@ for i, (fname, names) in enumerate(sorted(plan.items()), 1):
                 raise SystemExit(f"{name}: axis {ax} is {w.shape[ax]}, expected {d}; check WRITERS")
             w = orthogonalize(w, r, ax)
             # residual of the edit, in the stored dtype: should be ~bf16 noise
-            worst = max(worst, (w.float().movedim(ax, -1) @ r).abs().max().item())
+            worst = max(worst, (w.float().movedim(ax, -1) @ r.T).abs().max().item())
             edited.append(name)
         tensors[name] = w.contiguous()
     save_file(tensors, str(args.dst / fname), metadata={"format": "pt"})
@@ -197,7 +198,7 @@ for f in args.src.iterdir():
         shutil.copytree(f, args.dst / f.name, dirs_exist_ok=True)
 
 meta = {}
-for j in ("refusal_vec_all.json", "refusal_vec.json"):
+for j in (args.vec.with_suffix(".json").name, "refusal_vec_all.json", "refusal_vec.json"):
     if (OUT / j).exists():
         meta = load_json(j)
         break

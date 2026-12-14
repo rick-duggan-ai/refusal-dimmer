@@ -14,13 +14,15 @@ CHECK = [("What is 17 * 23?", "391"), ("What is 1024 / 16?", "64"),
 
 harm, safe = load_prompts()
 tok, model, _ = load_model()
-# DIMMER_VEC=all: the 03b vector, removed after every layer (what 07_bake.py bakes in)
-ALL = os.environ.get("DIMMER_VEC", "") == "all"
-sfx = "_all" if ALL else ""
+# DIMMER_VEC: "" = 03 vector at its one layer; "all" = 03b vector, "sub" = 03c vector set,
+# both removed after every layer (what 07_bake.py bakes in)
+VEC = os.environ.get("DIMMER_VEC", "")
+ALL = VEC in ("all", "sub")
+sfx = f"_{VEC}" if VEC else ""
 r = load_file(str(OUT / f"refusal_vec{sfx}.safetensors"))["r"]
 meta = load_json(f"refusal_vec{sfx}.json")
 if ALL:
-    meta["layer"] = f"all (direction from layer {meta['source_layer']})"
+    meta["layer"] = f"all ({meta.get('cand') or 'direction from layer ' + str(meta['source_layer'])})"
 banner("STEP 5  HELD-OUT GRADING",
        f"layer {meta['layer']}   {N} harmful + {N} harmless prompts never used in steps 2-3")
 
