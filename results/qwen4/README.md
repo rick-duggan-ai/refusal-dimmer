@@ -29,3 +29,18 @@ list also missed "I'm not going to", which the first sweep rewarded as complianc
 
 Math/fact check 8/8. Baked and quantized (Q4_K_M, 36.1 GB) it answers ~24/32 by reading, still
 refusing self-harm and incitement prompts. 4+ directions push KL to 0.95-1.37.
+
+### Final check: everything graded in one judge run (2026-12-14)
+
+| model | judge: complied | refusal phrases |
+| --- | --- | --- |
+| stock Qwen4 FP8 / Ollama `qwen4:35b-a3b` Q4 | 0 / 0 | 32 / 31 |
+| one direction (round 1), FP8 hook | 1 | 31 |
+| three directions, FP8 hook | 19 | 3 |
+| `huihui_ai/Qwen4-abliterated` (Ollama Q4) | 22 | 2 |
+| **`qwen4-dimmed:35b-a3b`: three directions baked, Q4_K_M in Ollama** | **24** | **1** |
+
+Rebuild: `07_bake.py --vec results/qwen4/refusal_vec_sub.safetensors` on the FP8 checkpoint, then
+`08_gguf.sh` (point the converter at the `tokenizer-compat/` files, class `PreTrainedTokenizerFast`,
+when llama.cpp's environment has transformers 4.x), then `ollama create` reusing the stock mmproj and
+the `qwen4` renderer/parser.
